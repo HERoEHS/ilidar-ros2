@@ -176,10 +176,13 @@ struct DeviceSettings {
     bool publish_pointcloud_amplitude = true;
     bool publish_info = true;
     bool publish_diagnostics = true;
-    // Drop point-cloud pixels that came one F1 period closer since the last
-    // frame (dual-frequency unwrapping slip, see wrap_jump_filter.hpp).
+    // Point-cloud pixel cleanup, see wrap_jump_filter.hpp: one F1 period
+    // closer than the last frame (dual-frequency unwrapping slip), any jump
+    // closer than spike_hold_threshold [m] (0 off), isolated pixels.
     bool wrap_jump_filter = false;
     double wrap_jump_tolerance = 0.10;
+    double spike_hold_threshold = 0.0;
+    bool drop_isolated_points = false;
     int sensor_qos_depth = 5;
     double mount_translation_x = 0.0;
     double mount_translation_y = 0.0;
@@ -232,7 +235,8 @@ struct DeviceContext {
     iTFS::WrapJumpFilter wrap_jump_filter;
     std::vector<float> wrap_range;
     std::vector<uint8_t> wrap_drop;
-    std::atomic<uint64_t> wrap_jump_dropped_count{0};
+    std::atomic<uint64_t> jump_dropped_count{0};
+    std::atomic<uint64_t> isolated_dropped_count{0};
     std::atomic<bool> faulted{false};
     std::atomic<uint8_t> frame_request_mask{0};
     std::mutex status_mutex;
@@ -606,6 +610,10 @@ class LiteCoreNode : public rclcpp::Node {
         default_settings_.wrap_jump_filter = declare_immutable_parameter<bool>("wrap_jump_filter", false);
         default_settings_.wrap_jump_tolerance =
             declare_immutable_parameter<double>("wrap_jump_tolerance", 0.10);
+        default_settings_.spike_hold_threshold =
+            declare_immutable_parameter<double>("spike_hold_threshold", 0.0);
+        default_settings_.drop_isolated_points =
+            declare_immutable_parameter<bool>("drop_isolated_points", false);
         default_settings_.sensor_qos_depth = static_cast<int>(
             std::max<int64_t>(declare_immutable_parameter<int64_t>("sensor_qos_depth", 5), 1));
         diagnostics_qos_depth_ = static_cast<int>(
@@ -736,6 +744,10 @@ class LiteCoreNode : public rclcpp::Node {
             context, "wrap_jump_filter", default_settings_.wrap_jump_filter);
         settings.wrap_jump_tolerance = device_parameter(
             context, "wrap_jump_tolerance", default_settings_.wrap_jump_tolerance);
+        settings.spike_hold_threshold = device_parameter(
+            context, "spike_hold_threshold", default_settings_.spike_hold_threshold);
+        settings.drop_isolated_points = device_parameter(
+            context, "drop_isolated_points", default_settings_.drop_isolated_points);
         settings.sensor_qos_depth = static_cast<int>(std::max<int64_t>(
             device_parameter<int64_t>(context, "sensor_qos_depth",
                                       default_settings_.sensor_qos_depth),
@@ -1249,8 +1261,10 @@ class LiteCoreNode : public rclcpp::Node {
                           snapshot.image_frame_error_frame_count),
                 key_value("ros_frame_overwrite_count",
                           context->ros_frame_overwrite_count.load(std::memory_order_relaxed)),
-                key_value("wrap_jump_dropped_count",
-                          context->wrap_jump_dropped_count.load(std::memory_order_relaxed)),
+                key_value("jump_dropped_count",
+                          context->jump_dropped_count.load(std::memory_order_relaxed)),
+                key_value("isolated_dropped_count",
+                          context->isolated_dropped_count.load(std::memory_order_relaxed)),
                 key_value("udp_rx_drop_count", sensor.sensor_udp_rx_drop_count),
                 key_value("udp_tx_drop_count", sensor.sensor_udp_tx_drop_count),
                 key_value("warning", hex_string(reported_sensor_warning)),
@@ -1882,13 +1896,17 @@ class LiteCoreNode : public rclcpp::Node {
                 return 0.0f;
             }
         };
-        const bool wrap_filter = context.settings.wrap_jump_filter && dual && depth_path;
+        const bool wrap = context.settings.wrap_jump_filter && dual;
+        const bool wrap_filter = depth_path &&
+            (wrap || context.settings.spike_hold_threshold > 0.0 || context.settings.drop_isolated_points);
         if (wrap_filter) {
             const size_t pixels = static_cast<size_t>(iTFS::lite_max_row) * iTFS::lite_max_col;
             if (!context.wrap_jump_filter.configured()) {
                 context.wrap_jump_filter.configure(
                     iTFS::lite_max_row, iTFS::lite_max_col, iTFS::depth_f1_max_m,
-                    static_cast<float>(context.settings.wrap_jump_tolerance), 0.2);
+                    static_cast<float>(context.settings.wrap_jump_tolerance), 0.2,
+                    static_cast<float>(context.settings.spike_hold_threshold),
+                    context.settings.drop_isolated_points);
                 context.wrap_range.resize(pixels);
                 context.wrap_drop.resize(pixels);
             }
@@ -1903,11 +1921,11 @@ class LiteCoreNode : public rclcpp::Node {
                         decode_depth_m(r, c) * std::sqrt(dx * dx + dy * dy + dz * dz);
                 }
             }
-            const size_t dropped = context.wrap_jump_filter.apply(
-                rclcpp::Time(frame.stamp).seconds(), context.wrap_range.data(), context.wrap_drop.data());
-            if (dropped > 0) {
-                context.wrap_jump_dropped_count.fetch_add(dropped, std::memory_order_relaxed);
-            }
+            const auto dropped = context.wrap_jump_filter.apply(
+                rclcpp::Time(frame.stamp).seconds(), context.wrap_range.data(), wrap,
+                context.wrap_drop.data());
+            context.jump_dropped_count.fetch_add(dropped.jump, std::memory_order_relaxed);
+            context.isolated_dropped_count.fetch_add(dropped.isolated, std::memory_order_relaxed);
         }
         for (int r = 0; r < iTFS::lite_max_row; ++r) {
             for (int c = 0; c < iTFS::lite_max_col; ++c, ++iter_x, ++iter_y, ++iter_z) {

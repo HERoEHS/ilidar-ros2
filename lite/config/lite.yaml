@@ -50,14 +50,25 @@ ilidar_lite_core:
     publish_info: true
     publish_diagnostics: true
 
-    # Point cloud only: drop a pixel that came one F1 period (1.499 m) closer
-    # than in the frame before, +- wrap_jump_tolerance [m] (dual-frequency
-    # unwrapping slip). ALICE M2 2026-10-29, robot at rest: 18 of 18 one-frame
-    # blobs read 1.48..1.51 m closer; the floor pulled in by that much was
-    # marked as an obstacle beside the robot. Never drops a pixel two frames
-    # in a row. Depth images are not filtered.
+    # Point cloud only (depth images are not filtered), see
+    # src/wrap_jump_filter.hpp. ALICE M2 2026-10-29, robot at rest:
+    # - wrap_jump_filter: drop a pixel that came one F1 period (1.499 m)
+    #   closer than in the frame before, +- wrap_jump_tolerance [m]
+    #   (dual-frequency unwrapping slip). 18 of 18 one-frame blobs read
+    #   1.48..1.51 m closer; the floor pulled in by that much was marked as an
+    #   obstacle beside the robot.
+    # - spike_hold_threshold [m]: also hold any pixel that came more than this
+    #   closer for one frame (one 0.21 m blob 20 cm in front of the robot was
+    #   left). Something really appearing is late by 33 ms; approaching it
+    #   gradually is never held. 0 turns it off.
+    # - drop_isolated_points: a pixel with none of its 4 neighbours kept (the
+    #   firmware dust filter is not implemented).
+    # Same bag replayed: transient near-robot obstacle points 416 -> 0,
+    # objects seen every frame untouched.
     wrap_jump_filter: true
     wrap_jump_tolerance: 0.10
+    spike_hold_threshold: 0.15
+    drop_isolated_points: true
 
     sensor_qos_depth: 5
     diagnostics_qos_depth: 10
