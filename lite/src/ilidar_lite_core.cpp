@@ -43,6 +43,7 @@
 #include <opencv2/opencv.hpp>
 
 #include "ilidar_lite.hpp"
+#include "wrap_jump_filter.hpp"
 
 namespace {
 constexpr double half_pi = 1.5707963267948966;
@@ -175,6 +176,10 @@ struct DeviceSettings {
     bool publish_pointcloud_amplitude = true;
     bool publish_info = true;
     bool publish_diagnostics = true;
+    // Drop point-cloud pixels that came one F1 period closer since the last
+    // frame (dual-frequency unwrapping slip, see wrap_jump_filter.hpp).
+    bool wrap_jump_filter = false;
+    double wrap_jump_tolerance = 0.10;
     int sensor_qos_depth = 5;
     double mount_translation_x = 0.0;
     double mount_translation_y = 0.0;
@@ -224,6 +229,10 @@ struct DeviceContext {
     bool calibration_ready = false;
     bool sn_change_logged = false;
     std::atomic<uint64_t> ros_frame_overwrite_count{0};
+    iTFS::WrapJumpFilter wrap_jump_filter;
+    std::vector<float> wrap_range;
+    std::vector<uint8_t> wrap_drop;
+    std::atomic<uint64_t> wrap_jump_dropped_count{0};
     std::atomic<bool> faulted{false};
     std::atomic<uint8_t> frame_request_mask{0};
     std::mutex status_mutex;
@@ -594,6 +603,9 @@ class LiteCoreNode : public rclcpp::Node {
             declare_immutable_parameter<bool>("publish_pointcloud_amplitude", true);
         default_settings_.publish_info = declare_immutable_parameter<bool>("publish_info", true);
         default_settings_.publish_diagnostics = declare_immutable_parameter<bool>("publish_diagnostics", true);
+        default_settings_.wrap_jump_filter = declare_immutable_parameter<bool>("wrap_jump_filter", false);
+        default_settings_.wrap_jump_tolerance =
+            declare_immutable_parameter<double>("wrap_jump_tolerance", 0.10);
         default_settings_.sensor_qos_depth = static_cast<int>(
             std::max<int64_t>(declare_immutable_parameter<int64_t>("sensor_qos_depth", 5), 1));
         diagnostics_qos_depth_ = static_cast<int>(
@@ -720,6 +732,10 @@ class LiteCoreNode : public rclcpp::Node {
             context, "publish_info", default_settings_.publish_info);
         settings.publish_diagnostics = device_parameter(
             context, "publish_diagnostics", default_settings_.publish_diagnostics);
+        settings.wrap_jump_filter = device_parameter(
+            context, "wrap_jump_filter", default_settings_.wrap_jump_filter);
+        settings.wrap_jump_tolerance = device_parameter(
+            context, "wrap_jump_tolerance", default_settings_.wrap_jump_tolerance);
         settings.sensor_qos_depth = static_cast<int>(std::max<int64_t>(
             device_parameter<int64_t>(context, "sensor_qos_depth",
                                       default_settings_.sensor_qos_depth),
@@ -1233,6 +1249,8 @@ class LiteCoreNode : public rclcpp::Node {
                           snapshot.image_frame_error_frame_count),
                 key_value("ros_frame_overwrite_count",
                           context->ros_frame_overwrite_count.load(std::memory_order_relaxed)),
+                key_value("wrap_jump_dropped_count",
+                          context->wrap_jump_dropped_count.load(std::memory_order_relaxed)),
                 key_value("udp_rx_drop_count", sensor.sensor_udp_rx_drop_count),
                 key_value("udp_tx_drop_count", sensor.sensor_udp_tx_drop_count),
                 key_value("warning", hex_string(reported_sensor_warning)),
@@ -1842,23 +1860,66 @@ class LiteCoreNode : public rclcpp::Node {
         // Invalid pixels remain in the organized cloud as NaN rather than
         // changing width/height or silently compacting the point set.
         const float nan = std::numeric_limits<float>::quiet_NaN();
+
+        // Only dual frequency unwraps the F1 phase; single-frequency modes
+        // cannot slip by one F1 period.
+        const bool dual = (frame.lite_img_data.mode & iTFS::lite_capture_mode_freq_mask) ==
+                          (iTFS::lite_capture_mode_freq_dual << iTFS::lite_capture_mode_freq_pos);
+        const bool depth_path = frame.lite_img_data.depth_on &&
+                                (depth_image8 != nullptr || depth_image16 != nullptr);
+        auto decode_depth_m = [&](int r, int c) -> float {
+            switch (context.output_layout.depth_mode) {
+            case iTFS::packet::info_v3_data_output_depth_mm_16bit:
+                return static_cast<float>(depth_image16[r][c]) * 0.001f;
+            case iTFS::packet::info_v3_data_output_depth_raw_q16:
+                return static_cast<float>(depth_image16[r][c]) * depth_raw_q16_to_m;
+            case iTFS::packet::info_v3_data_output_depth_lin_8bit:
+                return static_cast<float>(depth_image8[r][c]) * depth_lin8_to_m;
+            case iTFS::packet::info_v3_data_output_depth_log_8bit:
+                return static_cast<float>(iTFS::decode_lite_depth_log8_mm(
+                           depth_image8[r][c], frame.lite_img_data.mode)) * 0.001f;
+            default:
+                return 0.0f;
+            }
+        };
+        const bool wrap_filter = context.settings.wrap_jump_filter && dual && depth_path;
+        if (wrap_filter) {
+            const size_t pixels = static_cast<size_t>(iTFS::lite_max_row) * iTFS::lite_max_col;
+            if (!context.wrap_jump_filter.configured()) {
+                context.wrap_jump_filter.configure(
+                    iTFS::lite_max_row, iTFS::lite_max_col, iTFS::depth_f1_max_m,
+                    static_cast<float>(context.settings.wrap_jump_tolerance), 0.2);
+                context.wrap_range.resize(pixels);
+                context.wrap_drop.resize(pixels);
+            }
+            // depth_m is z depth; the slip is one period of the optical path,
+            // i.e. of the ray length.
+            for (int r = 0; r < iTFS::lite_max_row; ++r) {
+                for (int c = 0; c < iTFS::lite_max_col; ++c) {
+                    const float dx = context.reconstruction_map.dir[0][r][c];
+                    const float dy = context.reconstruction_map.dir[1][r][c];
+                    const float dz = context.reconstruction_map.dir[2][r][c];
+                    context.wrap_range[static_cast<size_t>(r) * iTFS::lite_max_col + c] =
+                        decode_depth_m(r, c) * std::sqrt(dx * dx + dy * dy + dz * dz);
+                }
+            }
+            const size_t dropped = context.wrap_jump_filter.apply(
+                rclcpp::Time(frame.stamp).seconds(), context.wrap_range.data(), context.wrap_drop.data());
+            if (dropped > 0) {
+                context.wrap_jump_dropped_count.fetch_add(dropped, std::memory_order_relaxed);
+            }
+        }
         for (int r = 0; r < iTFS::lite_max_row; ++r) {
             for (int c = 0; c < iTFS::lite_max_col; ++c, ++iter_x, ++iter_y, ++iter_z) {
                 float x = nan;
                 float y = nan;
                 float z = nan;
 
-                if (frame.lite_img_data.depth_on &&
-                    (depth_image8 != nullptr || depth_image16 != nullptr)) {
-                    float depth_m = 0.0f;
-                    if (context.output_layout.depth_mode == iTFS::packet::info_v3_data_output_depth_mm_16bit) {
-                        depth_m = static_cast<float>(depth_image16[r][c]) * 0.001f;
-                    } else if (context.output_layout.depth_mode == iTFS::packet::info_v3_data_output_depth_raw_q16) {
-                        depth_m = static_cast<float>(depth_image16[r][c]) * depth_raw_q16_to_m;
-                    } else if (context.output_layout.depth_mode == iTFS::packet::info_v3_data_output_depth_lin_8bit) {
-                        depth_m = static_cast<float>(depth_image8[r][c]) * depth_lin8_to_m;
-                    } else if (context.output_layout.depth_mode == iTFS::packet::info_v3_data_output_depth_log_8bit) {
-                        depth_m = static_cast<float>(iTFS::decode_lite_depth_log8_mm(depth_image8[r][c], frame.lite_img_data.mode)) * 0.001f;
+                if (depth_path) {
+                    float depth_m = decode_depth_m(r, c);
+                    if (wrap_filter &&
+                        context.wrap_drop[static_cast<size_t>(r) * iTFS::lite_max_col + c]) {
+                        depth_m = 0.0f;
                     }
                     if (depth_m > 0.0f) {
                         // Same axis conversion as lite_pcl_example.cpp.
