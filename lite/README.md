@@ -184,6 +184,17 @@ required.
 |`publish_diagnostics`|`true`|Publish diagnostics|
 |`sensor_qos_depth`|`5`|Sensor-data history depth|
 |`diagnostics_qos_depth`|`10`|Diagnostics history depth|
+|`wrap_jump_filter`|`false`|Drop pixels that came one F1 period (1.499 m) closer than the previous frame (dual frequency only)|
+|`wrap_jump_tolerance`|`0.10`|Tolerance [m] of that period|
+|`spike_hold_threshold`|`0.0`|Hold for one frame any pixel that came more than this [m] closer; `0` off|
+|`drop_isolated_points`|`false`|Drop pixels none of whose 4 neighbours is kept|
+|`min_cluster_size`|`0`|Drop groups of fewer kept pixels than this, joined through 4 neighbours of similar range; `0` off|
+|`cluster_range_tolerance`|`0.10`|Range difference [m] that still joins two neighbours|
+|`cluster_range_ratio`|`0.0`|Same as a fraction of range; the larger of the two applies|
+
+The filter parameters above change the point cloud only; depth images are
+published unfiltered. See `src/wrap_jump_filter.hpp` and `config/lite.yaml`
+for the measurements behind the ALICE M2 values.
 
 Pose parameters use `mount_translation_{x,y,z}`,
 `mount_rotation_{roll,pitch,yaw}`, `optical_translation_{x,y,z}`, and
@@ -242,8 +253,10 @@ layout values.
 ## Diagnostics and Performance
 
 Diagnostics include identity, input modes, sensor warnings, temperature,
-power, packet error counters, conversion warnings, frame IDs, and
-`ros_frame_overwrite_count`.
+power, packet error counters, conversion warnings, frame IDs,
+`ros_frame_overwrite_count`, and the pixels dropped by the point-cloud filters
+since start (`jump_dropped_count`, `isolated_dropped_count`,
+`small_cluster_dropped_count`).
 
 - `OK`: no active warning and native ROS input modes are used.
 - `WARN`: sensor/frame warning, missing rows, or non-native input conversion.
