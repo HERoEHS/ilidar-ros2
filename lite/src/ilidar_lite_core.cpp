@@ -51,6 +51,7 @@ constexpr uint16_t confidence_raw_valid_threshold = 16;
 constexpr auto output_mode_warning_repeat_period = std::chrono::seconds(5);
 constexpr auto diagnostics_publish_period = std::chrono::seconds(1);
 constexpr auto subscription_poll_period = std::chrono::milliseconds(100);
+constexpr int64_t max_cluster_size = static_cast<int64_t>(iTFS::lite_max_row) * iTFS::lite_max_col;
 
 constexpr uint8_t request_depth = 1u << 0;
 constexpr uint8_t request_amplitude = 1u << 1;
@@ -178,11 +179,15 @@ struct DeviceSettings {
     bool publish_diagnostics = true;
     // Point-cloud pixel cleanup, see wrap_jump_filter.hpp: one F1 period
     // closer than the last frame (dual-frequency unwrapping slip), any jump
-    // closer than spike_hold_threshold [m] (0 off), isolated pixels.
+    // closer than spike_hold_threshold [m] (0 off), isolated pixels, groups of
+    // fewer than min_cluster_size range-joined pixels (0 off).
     bool wrap_jump_filter = false;
     double wrap_jump_tolerance = 0.10;
     double spike_hold_threshold = 0.0;
     bool drop_isolated_points = false;
+    int min_cluster_size = 0;
+    double cluster_range_tolerance = 0.10;
+    double cluster_range_ratio = 0.0;
     int sensor_qos_depth = 5;
     double mount_translation_x = 0.0;
     double mount_translation_y = 0.0;
@@ -237,6 +242,7 @@ struct DeviceContext {
     std::vector<uint8_t> wrap_drop;
     std::atomic<uint64_t> jump_dropped_count{0};
     std::atomic<uint64_t> isolated_dropped_count{0};
+    std::atomic<uint64_t> small_cluster_dropped_count{0};
     std::atomic<bool> faulted{false};
     std::atomic<uint8_t> frame_request_mask{0};
     std::mutex status_mutex;
@@ -614,6 +620,12 @@ class LiteCoreNode : public rclcpp::Node {
             declare_immutable_parameter<double>("spike_hold_threshold", 0.0);
         default_settings_.drop_isolated_points =
             declare_immutable_parameter<bool>("drop_isolated_points", false);
+        default_settings_.min_cluster_size = static_cast<int>(std::clamp<int64_t>(
+            declare_immutable_parameter<int64_t>("min_cluster_size", 0), 0, max_cluster_size));
+        default_settings_.cluster_range_tolerance = std::max(
+            declare_immutable_parameter<double>("cluster_range_tolerance", 0.10), 0.0);
+        default_settings_.cluster_range_ratio = std::max(
+            declare_immutable_parameter<double>("cluster_range_ratio", 0.0), 0.0);
         default_settings_.sensor_qos_depth = static_cast<int>(
             std::max<int64_t>(declare_immutable_parameter<int64_t>("sensor_qos_depth", 5), 1));
         diagnostics_qos_depth_ = static_cast<int>(
@@ -748,6 +760,13 @@ class LiteCoreNode : public rclcpp::Node {
             context, "spike_hold_threshold", default_settings_.spike_hold_threshold);
         settings.drop_isolated_points = device_parameter(
             context, "drop_isolated_points", default_settings_.drop_isolated_points);
+        settings.min_cluster_size = static_cast<int>(std::clamp<int64_t>(
+            device_parameter<int64_t>(context, "min_cluster_size", default_settings_.min_cluster_size),
+            0, max_cluster_size));
+        settings.cluster_range_tolerance = std::max(device_parameter(
+            context, "cluster_range_tolerance", default_settings_.cluster_range_tolerance), 0.0);
+        settings.cluster_range_ratio = std::max(device_parameter(
+            context, "cluster_range_ratio", default_settings_.cluster_range_ratio), 0.0);
         settings.sensor_qos_depth = static_cast<int>(std::max<int64_t>(
             device_parameter<int64_t>(context, "sensor_qos_depth",
                                       default_settings_.sensor_qos_depth),
@@ -1265,6 +1284,8 @@ class LiteCoreNode : public rclcpp::Node {
                           context->jump_dropped_count.load(std::memory_order_relaxed)),
                 key_value("isolated_dropped_count",
                           context->isolated_dropped_count.load(std::memory_order_relaxed)),
+                key_value("small_cluster_dropped_count",
+                          context->small_cluster_dropped_count.load(std::memory_order_relaxed)),
                 key_value("udp_rx_drop_count", sensor.sensor_udp_rx_drop_count),
                 key_value("udp_tx_drop_count", sensor.sensor_udp_tx_drop_count),
                 key_value("warning", hex_string(reported_sensor_warning)),
@@ -1898,7 +1919,8 @@ class LiteCoreNode : public rclcpp::Node {
         };
         const bool wrap = context.settings.wrap_jump_filter && dual;
         const bool wrap_filter = depth_path &&
-            (wrap || context.settings.spike_hold_threshold > 0.0 || context.settings.drop_isolated_points);
+            (wrap || context.settings.spike_hold_threshold > 0.0 || context.settings.drop_isolated_points ||
+             context.settings.min_cluster_size > 1);
         if (wrap_filter) {
             const size_t pixels = static_cast<size_t>(iTFS::lite_max_row) * iTFS::lite_max_col;
             if (!context.wrap_jump_filter.configured()) {
@@ -1907,6 +1929,10 @@ class LiteCoreNode : public rclcpp::Node {
                     static_cast<float>(context.settings.wrap_jump_tolerance), 0.2,
                     static_cast<float>(context.settings.spike_hold_threshold),
                     context.settings.drop_isolated_points);
+                context.wrap_jump_filter.configure_clusters(
+                    context.settings.min_cluster_size,
+                    static_cast<float>(context.settings.cluster_range_tolerance),
+                    static_cast<float>(context.settings.cluster_range_ratio));
                 context.wrap_range.resize(pixels);
                 context.wrap_drop.resize(pixels);
             }
@@ -1926,6 +1952,7 @@ class LiteCoreNode : public rclcpp::Node {
                 context.wrap_drop.data());
             context.jump_dropped_count.fetch_add(dropped.jump, std::memory_order_relaxed);
             context.isolated_dropped_count.fetch_add(dropped.isolated, std::memory_order_relaxed);
+            context.small_cluster_dropped_count.fetch_add(dropped.small, std::memory_order_relaxed);
         }
         for (int r = 0; r < iTFS::lite_max_row; ++r) {
             for (int c = 0; c < iTFS::lite_max_col; ++c, ++iter_x, ++iter_y, ++iter_z) {

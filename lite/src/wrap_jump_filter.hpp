@@ -31,6 +31,14 @@ namespace iTFS {
 //    1.32..1.38 m. Repeated max_grow times.
 // 3. Isolated: with drop_isolated, a pixel none of whose 4 neighbours is kept
 //    (the dust filter the LITE firmware does not implement).
+// 4. Small cluster: with min_cluster > 0, kept pixels are joined to their kept
+//    4 neighbours whose range differs by at most
+//    max(cluster_tolerance_m, cluster_tolerance_ratio * range); a joined group
+//    of fewer than min_cluster pixels is dropped. Step 3 only drops a pixel
+//    with no kept neighbour at all, so a few weak pixels hanging off a surface
+//    at another range pass it. ALICE M2 2026-12-17 (LITE-3 SN 100 carried by
+//    hand past windows): such groups of 3..10 pixels, 2..3 m away, amplitude
+//    near the floor (~100), passed steps 1..3 at about 25 pixels a frame.
 // The previous range is always the raw reading, so no pixel is dropped for a
 // jump two frames in a row: something really appearing that much closer is
 // late by one frame (33 ms at 30 Hz); approaching it gradually is never held.
@@ -39,7 +47,15 @@ class WrapJumpFilter {
     struct Dropped {
         std::size_t jump = 0;
         std::size_t isolated = 0;
+        std::size_t small = 0;
     };
+
+    // Step 4 settings; min_cluster 0 turns it off.
+    void configure_clusters(int min_cluster, float cluster_tolerance_m, float cluster_tolerance_ratio) {
+        min_cluster_ = std::max(0, min_cluster);
+        cluster_tolerance_ = std::max(0.0f, cluster_tolerance_m);
+        cluster_ratio_ = std::max(0.0f, cluster_tolerance_ratio);
+    }
 
     void configure(int rows, int cols, float period_m, float tolerance_m, double max_gap_s,
                    float spike_m = 0.0f, bool drop_isolated = false,
@@ -132,9 +148,68 @@ class WrapJumpFilter {
             }
             std::copy(grow_.begin(), grow_.end(), drop);
         }
+        if (min_cluster_ > 1) {
+            dropped.small = drop_small_clusters(range, drop);
+        }
         std::copy(range, range + n, prev_.begin());
         return dropped;
     }
+
+    // Size of the range-joined group each kept pixel belongs to (0 for pixels
+    // not kept), as step 4 sees it; for tests and offline replays.
+    const std::vector<int> &cluster_sizes() const { return size_of_; }
+
+  private:
+    bool joined(float a, float b) const {
+        return std::fabs(a - b) <= std::max(cluster_tolerance_, cluster_ratio_ * std::min(a, b));
+    }
+
+    std::size_t drop_small_clusters(const float *range, uint8_t *drop) {
+        const std::size_t n = static_cast<std::size_t>(rows_) * cols_;
+        label_.assign(n, -1);
+        size_of_.assign(n, 0);
+        members_.clear();
+        std::size_t removed = 0;
+        auto kept = [&](std::size_t j) { return range[j] > 0.0f && !drop[j]; };
+        for (std::size_t seed = 0; seed < n; ++seed) {
+            if (label_[seed] >= 0 || !kept(seed)) {
+                continue;
+            }
+            // Flood fill one group; members_ doubles as the queue.
+            members_.clear();
+            members_.push_back(seed);
+            label_[seed] = static_cast<int>(seed);
+            for (std::size_t q = 0; q < members_.size(); ++q) {
+                const std::size_t i = members_[q];
+                const int r = static_cast<int>(i / cols_), c = static_cast<int>(i % cols_);
+                const int nr[4] = {r - 1, r + 1, r, r};
+                const int nc[4] = {c, c, c - 1, c + 1};
+                for (int k = 0; k < 4; ++k) {
+                    if (nr[k] < 0 || nr[k] >= rows_ || nc[k] < 0 || nc[k] >= cols_) {
+                        continue;
+                    }
+                    const std::size_t j = index(nr[k], nc[k]);
+                    if (label_[j] < 0 && kept(j) && joined(range[i], range[j])) {
+                        label_[j] = static_cast<int>(seed);
+                        members_.push_back(j);
+                    }
+                }
+            }
+            const int size = static_cast<int>(members_.size());
+            for (const std::size_t i : members_) {
+                size_of_[i] = size;
+            }
+            if (size < min_cluster_) {
+                for (const std::size_t i : members_) {
+                    drop[i] = 1;
+                }
+                removed += members_.size();
+            }
+        }
+        return removed;
+    }
+
+  public:
 
   private:
     std::size_t index(int r, int c) const { return static_cast<std::size_t>(r) * cols_ + c; }
@@ -151,6 +226,12 @@ class WrapJumpFilter {
     float min_approach_ = 1.0f;
     int max_grow_ = 3;
     double last_stamp_s_ = -1.0;
+    int min_cluster_ = 0;
+    float cluster_tolerance_ = 0.10f;
+    float cluster_ratio_ = 0.0f;
+    std::vector<int> label_;
+    std::vector<int> size_of_;
+    std::vector<std::size_t> members_;
 };
 
 }  // namespace iTFS

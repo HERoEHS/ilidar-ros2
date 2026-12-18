@@ -65,10 +65,24 @@ ilidar_lite_core:
     #   firmware dust filter is not implemented).
     # Same bag replayed: transient near-robot obstacle points 416 -> 0,
     # objects seen every frame untouched.
+    # - min_cluster_size: drop a group of fewer pixels than this, joined
+    #   through 4 neighbours whose range differs by at most
+    #   max(cluster_range_tolerance [m], cluster_range_ratio * range). 0 off.
+    #   ALICE M2 2026-12-17 (LITE-3 carried by hand past windows, 5674
+    #   frames): weak (amplitude ~100) groups of 3..10 pixels, 2..3 m away,
+    #   passed the filters above. With 8: floating pixels within 3 m
+    #   (<= 6 pixels, itself included, within 10 cm in its 7x7 window)
+    #   24.3 -> 4.0 a frame; only 5 % of the dropped pixels read the same
+    #   range in the frames before and after (87.6 % of the kept ones did);
+    #   kept pixels lost 0.05..0.25 % within 3 m. The smallest group kept, 8 pixels, is about 4 x 4 cm at
+    #   2 m and 6 x 6 cm at 3 m (1 pixel = 0.38 deg).
     wrap_jump_filter: true
     wrap_jump_tolerance: 0.10
     spike_hold_threshold: 0.15
     drop_isolated_points: true
+    min_cluster_size: 8
+    cluster_range_tolerance: 0.10
+    cluster_range_ratio: 0.03
 
     sensor_qos_depth: 5
     diagnostics_qos_depth: 10
